@@ -19,6 +19,7 @@ class SkillBundleTests(unittest.TestCase):
             "requirements.txt",
             "scripts/fetch_transcript.py",
             "scripts/fetch_media.py",
+            "scripts/fetch_visuals.py",
             "scripts/browser_media_links.js",
             "assets/banner.png",
             "agents/openai.yaml",
@@ -47,6 +48,18 @@ class SkillBundleTests(unittest.TestCase):
         metadata = (REPO_ROOT / "agents" / "openai.yaml").read_text(encoding="utf-8")
         self.assertIn('display_name: "Video Fetcher to Markdown"', metadata)
         self.assertIn("$youtube-fetcher", metadata)
+
+    def test_skill_routes_visual_requests_and_honesty_contract(self):
+        text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        for token in (
+            "scripts/fetch_visuals.py",
+            "visual_evidence_available",
+            "partial_visual_coverage",
+            "transcript_only",
+            "Signed-out browser player fallback",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, text)
 
     def test_installer_verifier_is_executable(self):
         verifier = REPO_ROOT / ".scripts" / "verify-isolated-install.sh"

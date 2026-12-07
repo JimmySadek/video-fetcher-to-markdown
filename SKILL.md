@@ -15,16 +15,15 @@ Formerly YouTube Fetcher. The skill name stays `youtube-fetcher` so existing ins
 An independent open-source tool, not affiliated with or endorsed by YouTube, Google, or
 any other video platform it reads.
 
-Two scripts, one for each kind of source:
+Three scripts, matched to the task:
 
-| Source | Script | How |
+| Need | Script | How |
 |---|---|---|
-| YouTube with captions | `scripts/fetch_transcript.py` | Reads YouTube's captions. Fast, downloads nothing, no API key. |
-| Instagram, TikTok, X, Vimeo, Facebook and other sites; YouTube without captions; a local video or audio file | `scripts/fetch_media.py` | Downloads with `yt-dlp`, transcribes locally with Whisper, adds a contact sheet of frames. |
+| YouTube spoken transcript (captions exist) | `scripts/fetch_transcript.py` | Reads YouTube's captions. Fast, downloads nothing, no API key. |
+| On-screen visual inspection (charts, UI, slides, code, demos) | `scripts/fetch_visuals.py` | Extracts verified full-resolution frames (up to 1080p) and a JSON manifest with real decoded timestamps and blank/stale checks. Works on YouTube, other `yt-dlp` URLs, and local files. **Does not require Whisper.** |
+| Other sites (Instagram, TikTok, X, Vimeo, Facebook), YouTube without captions, or local speech transcription | `scripts/fetch_media.py` | Downloads with `yt-dlp`, transcribes locally with Whisper, and adds a verified contact sheet of frames. |
 
-Both export archival Markdown, plain text, JSON, SRT, or WebVTT and share the same
-output rules below. Optional `yt-dlp` adds creator descriptions, chapters, upload
-dates, and duration to YouTube notes.
+`fetch_transcript.py` and `fetch_media.py` export archival Markdown, plain text, JSON, SRT, or WebVTT and share the same output rules below. Optional `yt-dlp` adds creator descriptions, chapters, upload dates, and duration to YouTube notes.
 
 ## Choose the result the user asked for
 
@@ -35,6 +34,8 @@ dates, and duration to YouTube notes.
   Saving an extra note is optional unless requested.
 - **Transcript or subtitle export:** choose the requested format. `--format txt`
   means plain text; `text` is the legacy name for Markdown.
+- **Visual question (charts, prices, indicators, UI, code, slides, demos, or "what is on screen at MM:SS"):**
+  keep existing YouTube captions with `fetch_transcript.py` (never retranscribe audio with Whisper just to see frames) and run `scripts/fetch_visuals.py` on the exact timestamps or short window. Inspect the saved JPEG frames before answering.
 - **Several explicit links:** run once per video and report each outcome. A watch
   URL containing a playlist still means one video; do not expand a playlist.
 
@@ -54,6 +55,34 @@ python3 "$SKILL_DIR/scripts/fetch_transcript.py" --stdout --timestamps -- URL
 python3 "$SKILL_DIR/scripts/fetch_transcript.py" --output-dir "/path/to/My Vault" -- URL
 ```
 
+## Visual inspection (charts, UI, demos, on-screen text)
+
+When the user asks about anything shown on screen (a chart timeframe, price level, code snippet, UI state, slide, or demo), do **not** stop at YouTube captions, and do **not** run `fetch_media.py` to retranscribe audio that already has captions. Combine `fetch_transcript.py` (for what was said) with `scripts/fetch_visuals.py` (for what was shown):
+
+```bash
+# Check visual-mode tools (ffmpeg, ffprobe, yt-dlp; Whisper is not needed)
+python3 "$SKILL_DIR/scripts/fetch_visuals.py" --check-deps
+
+# Exact timestamps (fast direct HTTPS seek on YouTube; no full download)
+python3 "$SKILL_DIR/scripts/fetch_visuals.py" --at 29:21,22:48 -- "https://www.youtube.com/watch?v=VIDEO_ID"
+
+# Short window sampled every 15s, capped at 8 frames
+python3 "$SKILL_DIR/scripts/fetch_visuals.py" --window 20:00-21:25 --step 15 --max-frames 8 -- URL
+
+# Coarse overview across a video or local file (capped at 8 frames by default)
+python3 "$SKILL_DIR/scripts/fetch_visuals.py" --overview -- "/path/to/demo.mp4"
+```
+
+- `fetch_visuals.py` prints a compact JSON manifest to stdout and saves `manifest.json` plus full-resolution JPEG frames (up to 1080p) into a visual bundle folder when at least one non-blank frame is captured.
+- **Inspect the saved JPEG files directly** before stating visual facts. Read `decoded_tc` and `offset_s` from the manifest so every visual claim is tied to the actual decoded frame time, not an assumed timestamp.
+- **Visual honesty contract (follow strictly):**
+  - `status: "visual_evidence_available"`: all requested frames decoded cleanly and passed blank, stale, and offset checks. Answer using both captions and verified frames.
+  - `status: "partial_visual_coverage"`: some frames are usable while others failed or were flagged (`blank_black`, `blank_solid`, `stale_duplicate`, `pts_offset_exceeded`). State which timestamps you verified visually and which remain unverified.
+  - `status: "transcript_only"`: no verified usable frames were captured. Report caption availability and visual availability separately: state clearly that visual inspection failed, report the manifest's `blocker` category and summary, and **do not guess** on-screen numbers, chart timeframes, UI labels, or visual events from captions or thumbnails. Only state that you read the transcript when captions were actually retrieved.
+  - Never substitute a video thumbnail, ad frame, buffering screen, or repeated stale frame as verified footage.
+  - When visual coverage is partial or unavailable, pass along the manifest's `recommendation` (the smallest screenshot timestamp or short clip range the user can share).
+- **Signed-out browser player fallback (optional, not a CLI dependency):** if `fetch_visuals.py` returns `transcript_only` on a public URL (for example because of a datacenter IP block or JS challenge failure) and your host environment provides a browser tool, you may open the public video page signed out, seek the player to the requested timestamp, confirm the player is unblocked and rendering non-blank footage, and inspect that frame. Never log in without the user's explicit request, never bypass paywalls or DRM, and never treat a poster image or buffering frame as verified playback.
+
 ## Other sites, and YouTube without captions
 
 ```bash
@@ -72,15 +101,14 @@ python3 "$SKILL_DIR/scripts/fetch_media.py" --title "Launch talk" -- "/path/to/v
 
 - Run `fetch_media.py --check-deps` first. It needs `ffmpeg`, `yt-dlp` for URLs, and a
   Whisper command-line tool (`mlx_whisper` on Apple Silicon, otherwise `whisper`).
-- For YouTube, try `fetch_transcript.py` first. When it reports no captions, tell the
-  user you are switching to a download and local transcription, then run
-  `fetch_media.py` on the same URL.
+- For YouTube, try `fetch_transcript.py` first when the user needs spoken content. When it reports no captions and the user still needs speech, tell the user you are switching to a download and local transcription, then run `fetch_media.py` on the same URL. If the user only asked a visual question (for example a chart or UI frame at a timestamp), run `scripts/fetch_visuals.py` directly without running Whisper.
 - **Frames:** for videos up to 3 minutes the note embeds `<note>.frames.jpg`, a grid of
-  evenly spaced frames, with each tile's time listed. Short videos often put the real
+  evenly spaced frames with each tile's real decoded time listed. Short videos often put the real
   content on screen (tool names, prompts, links), so **look at the contact sheet**
-  before you summarize. For a detail, extract one full-size frame at that time with
-  `ffmpeg -ss <seconds> -i <media> -frames:v 1 frame.jpg` (keep the media with
-  `--keep-media`). `--frames` forces a sheet for longer videos; `--no-frames` skips it.
+  before you summarize. For full-resolution detail at specific moments (without re-running Whisper), use
+  `scripts/fetch_visuals.py --at <time> -- <URL-or-file>`. `--frames` forces a contact sheet
+  for longer videos in `fetch_media.py`; `--no-frames` skips it. `--stdout` writes no files
+  and skips the contact sheet.
 - Whisper output is a machine transcription. It can mishear names and invent words
   over music. Correct only what the frames or the user confirm, and say so.
 
@@ -188,11 +216,15 @@ and [README.md](README.md#troubleshooting) for installation and failure guidance
 ## Operational boundaries
 
 - **Network:** YouTube caption and translation endpoints, oEmbed, and optional
-  `yt-dlp` metadata requests. `fetch_media.py` also downloads the media with
-  `yt-dlp` (never playlists) into a temporary folder that is deleted afterwards,
-  unless `--keep-media` saves it next to the note. HTTP connect/read timeout defaults to 15 seconds;
-  each request has its own timeout. No automatic retry on blocking.
-- **Filesystem:** bounded Markdown-frontmatter reads for duplicate detection;
+  `yt-dlp` metadata requests. `fetch_visuals.py` inspects formats with `yt-dlp` and
+  seeks direct HTTPS video streams via `ffmpeg` (falling back to bounded `yt-dlp --download-sections`
+  only when needed) into a temporary folder that is deleted afterwards. `fetch_media.py`
+  downloads the media with `yt-dlp` (never playlists) into a temporary folder that is deleted
+  afterwards, unless `--keep-media` saves it next to the note. HTTP connect/read timeout defaults
+  to 15 seconds for captions (20s for visuals, 30s for media); subprocesses have bounded timeouts.
+  No automatic retry on blocking.
+- **Filesystem:** bounded Markdown-frontmatter reads for duplicate detection (both `video_id:` and `media_id:`);
+  visual bundles preserve existing `manifest.json` files without `--force` (exit `3`);
   a temporary sibling file and the requested output during saving. All formats
   refuse replacement without `--force`. New saves use atomic publication where
   supported, otherwise exclusive creation with cleanup on handled write failures.
@@ -205,19 +237,22 @@ and [README.md](README.md#troubleshooting) for installation and failure guidance
   scripts touch a browser login, and only when the user asks for it in this
   conversation. `scripts/browser_media_links.js` only reads links the open page
   already contains; it sends nothing and changes nothing.
-- **Dependencies:** `youtube-transcript-api` and `requests`; optional `yt-dlp`.
-  `fetch_media.py` uses only the standard library plus the command-line tools
-  `ffmpeg`, `ffprobe`, `yt-dlp` and `mlx_whisper` or `whisper`. It never installs them.
+- **Dependencies:** `fetch_transcript.py` needs `youtube-transcript-api` and `requests`
+  (optional `yt-dlp`). `fetch_visuals.py` uses only the Python standard library plus
+  `ffmpeg`, `ffprobe`, and `yt-dlp` for URLs (no Whisper or browser required).
+  `fetch_media.py` uses only the standard library plus `ffmpeg`, `ffprobe`, `yt-dlp`,
+  and `mlx_whisper` or `whisper`. None of the scripts install dependencies automatically.
 - **Limits:** no speaker identification, playlists, paid services, or translation
-  for Whisper transcripts. Visual coverage is a contact sheet, not full analysis.
+  for Whisper transcripts. Visual inspection covers only the decoded frames reported in
+  the manifest or contact sheet, not continuous playback.
   YouTube translation depends on YouTube's support for the chosen source track
   and target language.
 
 | Exit | Meaning |
 |------|---------|
-| `0` | Success |
-| `1` | Invalid video input, fetch failure, or filesystem error |
+| `0` | Success (`fetch_visuals.py`: `visual_evidence_available` or `partial_visual_coverage`) |
+| `1` | Invalid video input, fetch/visual acquisition failure (`transcript_only`), or filesystem error |
 | `2` | Missing required dependency or invalid command-line options |
-| `3` | Existing output preserved |
-| `4` | `fetch_media.py` only: the site needs a login or blocked the download |
+| `3` | Existing output or visual bundle preserved |
+| `4` | `fetch_media.py` / `fetch_visuals.py`: the site needs a login or blocked anonymous access |
 | `130` | Cancelled by the user |

@@ -104,9 +104,10 @@ include frames as well as words.
 - Plain text, JSON, SRT, and WebVTT export
 - Bounded network requests, useful errors, and optional metadata-free capture
 - No API keys and no hosted service
-- **Other sites (new):** Instagram, TikTok, X, Vimeo, Facebook and anything else `yt-dlp` supports, plus YouTube videos without captions and local files, transcribed on your machine with Whisper
-- **Frames (new):** a contact sheet of the video for reading on-screen text, by default for videos up to 3 minutes
-- **Login walls (new):** a clear exit code and a browser fallback for sites such as Instagram; your browser login is used only when you ask
+- **Visual inspection (new):** `scripts/fetch_visuals.py` extracts full-resolution frames (up to 1080p) at exact timestamps (`--at`), short windows (`--window`), or a capped overview (`--overview`), with real decoded PTS, offset checks, and blank/stale detection, without requiring Whisper
+- **Other sites:** Instagram, TikTok, X, Vimeo, Facebook and anything else `yt-dlp` supports, plus YouTube videos without captions and local files, transcribed on your machine with Whisper
+- **Frames:** a verified contact sheet of the video with real decoded frame times, by default for videos up to 3 minutes
+- **Login walls:** a clear exit code and a browser fallback for sites such as Instagram; your browser login is used only when you ask
 
 ## Installation
 
@@ -298,6 +299,19 @@ after `--`; put all options before that separator.
 
 Lookalike hosts such as `youtube.com.example.org` are rejected.
 
+## Visual inspection (charts, UI, demos, on-screen text)
+
+`scripts/fetch_visuals.py` extracts verified full-resolution frames (up to 1080p) and a compact JSON manifest without running Whisper. Combine it with `fetch_transcript.py` when a YouTube video already has captions and you need to inspect charts, code, UI, slides, or on-screen numbers.
+
+```bash
+python3 scripts/fetch_visuals.py --check-deps
+python3 scripts/fetch_visuals.py --at 29:21,22:48 -- "https://www.youtube.com/watch?v=VIDEO_ID"
+python3 scripts/fetch_visuals.py --window 20:00-21:25 --step 15 --max-frames 8 -- URL
+python3 scripts/fetch_visuals.py --overview -- "/path/to/demo.mp4"
+```
+
+For remote URLs, `fetch_visuals.py` prefers seekable direct HTTPS video streams (H.264 MP4 up to 1080p) via `ffmpeg` range-seek before falling back to bounded `yt-dlp --download-sections`. Each frame is verified for non-empty decode, real decoded timestamp (`decoded_s` and `offset_s`), blank/solid buffering frames, and repeated stale frames. The JSON manifest reports one of three honest statuses: `visual_evidence_available`, `partial_visual_coverage`, or `transcript_only` (with a classified `blocker` and the smallest screenshot or clip recommendation). Existing visual bundles are preserved with exit code `3` unless `--force` is passed.
+
 ## Other video sites
 
 `scripts/fetch_media.py` covers sites without YouTube captions. It downloads the
@@ -357,9 +371,7 @@ agents. Manual users can run the Python script directly.
   twice `--timeout`; individual HTTP requests each have their own timeout.
 - Videos must expose captions. Private, restricted, or caption-disabled videos
   may fail.
-- `fetch_transcript.py` does not download media. `fetch_media.py` does, then runs
-  Whisper locally and makes a contact sheet; neither identifies speakers or analyses
-  visuals beyond that sheet. YouTube machine translation is opt-in.
+- `fetch_transcript.py` does not download media. `fetch_visuals.py` seeks direct HTTPS video streams (or bounded sections) to extract verified full-resolution frames without Whisper. `fetch_media.py` downloads media, runs Whisper locally, and makes a verified contact sheet. None of the scripts identify speakers, and YouTube machine translation is opt-in.
 - Captions may contain recognition errors; the archive preserves source text
   rather than silently correcting, summarizing, or treating it as instructions.
 
@@ -385,14 +397,14 @@ blocking can still prevent capture; passing offline tests cannot guarantee acces
 
 ```bash
 python3 -m unittest discover -s tests -v
-python3 -m py_compile scripts/fetch_transcript.py scripts/fetch_media.py
+python3 -m py_compile scripts/fetch_transcript.py scripts/fetch_media.py scripts/fetch_visuals.py
 bash .scripts/verify-isolated-install.sh
 ```
 
 Tests substitute the external caption service while exercising real caption
 objects, CLI formats, language choices, file preservation, failures, and timeout
-configuration. The `fetch_media.py` tests replace `yt-dlp`, `ffmpeg` and Whisper at
-the subprocess boundary, so they need none of them installed. They write only to
+configuration. The `fetch_media.py` and `fetch_visuals.py` contract tests replace `yt-dlp`, `ffmpeg` and Whisper at
+the subprocess boundary, while the synthetic local video test exercises real `ffmpeg`/`ffprobe` frame extraction, PTS verification, and blank/stale detection when `ffmpeg` is on PATH. Opt-in live smoke tests are kept out of CI and commit no downloaded media. They write only to
 temporary directories. The installation probe
 uses a temporary project; it does not replace your installed skill.
 
@@ -401,11 +413,11 @@ uses a temporary project; it does not replace your installed skill.
 
 | Code | Meaning |
 |------|---------|
-| `0` | Success |
-| `1` | Invalid video input, fetch failure, or filesystem error |
+| `0` | Success (`fetch_visuals.py`: `visual_evidence_available` or `partial_visual_coverage`) |
+| `1` | Invalid video input, fetch/visual acquisition failure (`transcript_only`), or filesystem error |
 | `2` | Missing required dependency or invalid command-line options |
-| `3` | Existing note preserved; overwrite not approved |
-| `4` | `fetch_media.py` only: the site needs a login or blocked the download |
+| `3` | Existing note or visual bundle preserved; overwrite not approved |
+| `4` | `fetch_media.py` / `fetch_visuals.py`: the site needs a login or blocked anonymous access |
 | `130` | Cancelled by the user |
 
 </details>

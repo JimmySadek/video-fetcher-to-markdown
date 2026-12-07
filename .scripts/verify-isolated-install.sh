@@ -27,6 +27,7 @@ required_files=(
   "requirements.txt"
   "scripts/fetch_transcript.py"
   "scripts/fetch_media.py"
+  "scripts/fetch_visuals.py"
   "scripts/browser_media_links.js"
   "assets/banner.png"
   "agents/openai.yaml"
@@ -70,6 +71,7 @@ probe_python="${YOUTUBE_FETCHER_PYTHON:-python3}"
 "$probe_python" "$installed_skill/scripts/fetch_transcript.py" --check-deps
 "$probe_python" "$installed_skill/scripts/fetch_transcript.py" --help > "$probe_root/help.txt"
 "$probe_python" "$installed_skill/scripts/fetch_media.py" --help > "$probe_root/media-help.txt"
+"$probe_python" "$installed_skill/scripts/fetch_visuals.py" --help > "$probe_root/visuals-help.txt"
 
 # Exercise the copied script from an unrelated cwd, including offline file protection.
 (
@@ -90,7 +92,19 @@ with tempfile.TemporaryDirectory() as tmp:
     with patch.object(module, "check_dependencies", side_effect=AssertionError("Network/dependencies must not be needed")):
         assert module.main(["--output", str(dest), "--", "dQw4w9WgXcQ"]) == 3
     assert dest.read_text(encoding="utf-8") == "Keep my annotations"
-print("Copied skill preserves an existing note offline from a path containing spaces.")
+
+vis_spec = importlib.util.spec_from_file_location("installed_visuals", Path(sys.argv[1]) / "scripts/fetch_visuals.py")
+vis_module = importlib.util.module_from_spec(vis_spec)
+vis_spec.loader.exec_module(vis_module)
+with tempfile.TemporaryDirectory() as tmp:
+    bundle = Path(tmp) / "existing bundle"
+    bundle.mkdir()
+    manifest = bundle / "manifest.json"
+    manifest.write_text('{"keep": true}', encoding="utf-8")
+    with patch.object(vis_module, "check_dependencies", side_effect=AssertionError("Network/dependencies must not be needed")):
+        assert vis_module.main(["--output", str(bundle), "--at", "0:10", "--", "dQw4w9WgXcQ"]) == 3
+    assert manifest.read_text(encoding="utf-8") == '{"keep": true}'
+print("Copied skill preserves an existing note and visual bundle offline from a path containing spaces.")
 PY
 )
 printf 'Isolated install verified with skills CLI %s.\n' "$skills_cli_version"

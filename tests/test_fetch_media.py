@@ -32,8 +32,9 @@ def done(code=0, stdout="", stderr=""):
 class FakeTools:
     """Stand-ins for yt-dlp, ffprobe, ffmpeg and the Whisper CLIs; records every call."""
 
-    def __init__(self, metadata=None, ytdlp_error="", duration=35.6, has_video=True, has_audio=True, version="2026.10.01"):
+    def __init__(self, metadata=None, ytdlp_error="", duration=35.6, has_video=True, has_audio=True, version="2026.10.01", showinfo_pts=None):
         self.calls = []
+        self.timeouts = []
         self.metadata = metadata or {
             "id": "abc123",
             "title": "Four motion tips",
@@ -47,9 +48,11 @@ class FakeTools:
         }
         self.ytdlp_error = ytdlp_error
         self.duration, self.has_video, self.has_audio, self.version = duration, has_video, has_audio, version
+        self.showinfo_pts = showinfo_pts
 
     def __call__(self, command, timeout=None):
         self.calls.append(command)
+        self.timeouts.append((command[0], timeout))
         tool = command[0]
         if tool == "yt-dlp":
             if "--version" in command:
@@ -70,7 +73,13 @@ class FakeTools:
             return done(stdout=json.dumps({"streams": streams, "format": {"duration": str(self.duration)}}))
         if tool == "ffmpeg":
             Path(command[-1]).write_bytes(b"out")
-            return done()
+            stderr = ""
+            if self.showinfo_pts is not None and "-vf" in command:
+                stderr = "\n".join(
+                    f"[Parsed_showinfo_1 @ 0x1] n: {i} pts: {int(t*1000)} pts_time:{t}"
+                    for i, t in enumerate(self.showinfo_pts)
+                )
+            return done(stderr=stderr)
         if tool in ("mlx_whisper", "whisper"):
             sep = "-" if tool == "mlx_whisper" else "_"
             out_dir = Path(command[command.index(f"--output{sep}dir") + 1])
@@ -248,6 +257,182 @@ class LocalFileTests(unittest.TestCase):
     def test_stdout_rejects_output_flags(self):
         code, _, _ = run_cli(["--stdout", "--output-dir", "/tmp", "--", REEL], FakeTools())
         self.assertEqual(code, 2)
+
+
+class HardeningRegressionTests(unittest.TestCase):
+    def test_format_not_available_exits_1_not_4(self):
+        err_msg = (
+            "WARNING: [youtube] [jsc] Remote components challenge solver script (deno) were skipped\n"
+            "ERROR: [youtube] XN8tuO4QIRw: Requested format is not available. Use --list-formats"
+        )
+        code, _, err = run_cli(["--stdout", "--", REEL], FakeTools(ytdlp_error=err_msg))
+        self.assertEqual(code, 1)
+        self.assertNotIn("Browser fallback", err)
+        self.assertIn("challenge solver", err)
+
+    def test_ytdlp_base_preserves_warnings_and_prefers_direct_https_video(self):
+        tools = FakeTools()
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, _ = run_cli(["--output-dir", tmp, "--", REEL], tools)
+        self.assertEqual(code, 0)
+        ytdlp_calls = [c for c in tools.calls if c[0] == "yt-dlp"]
+        self.assertTrue(ytdlp_calls)
+        self.assertFalse(any("--no-warnings" in c for c in ytdlp_calls))
+        download = [c for c in ytdlp_calls if "-f" in c][0]
+        self.assertIn("protocol=https", download[download.index("-f") + 1])
+        self.assertIn("vcodec^=avc1", download[download.index("-f") + 1])
+
+    def test_all_subprocesses_receive_positive_timeouts(self):
+        tools = FakeTools()
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, _ = run_cli(["--output-dir", tmp, "--", REEL], tools)
+        self.assertEqual(code, 0)
+        self.assertTrue(tools.timeouts)
+        for tool, timeout in tools.timeouts:
+            with self.subTest(tool=tool):
+                self.assertIsNotNone(timeout)
+                self.assertGreater(timeout, 0)
+
+    def test_metadata_has_video_checks_requested_formats(self):
+        split_meta = {
+            "id": "split1",
+            "title": "Split DASH",
+            "uploader": "ch",
+            "duration": 20,
+            "extractor_key": "Youtube",
+            "webpage_url": "https://www.youtube.com/watch?v=split1",
+            "requested_formats": [
+                {"format_id": "137", "vcodec": "avc1.640028", "width": 1920},
+                {"format_id": "140", "vcodec": "none", "acodec": "mp4a"},
+            ],
+        }
+        self.assertTrue(media._metadata_has_video(split_meta))
+        # Audio-only selected format must not hide an available video stream in formats catalogue
+        audio_selected_but_video_available = {
+            "id": "a2",
+            "vcodec": "none",
+            "requested_formats": [{"format_id": "140", "vcodec": "none", "acodec": "mp4a"}],
+            "formats": [
+                {"format_id": "140", "vcodec": "none", "acodec": "mp4a"},
+                {"format_id": "137", "vcodec": "avc1.640028", "width": 1920},
+            ],
+        }
+        self.assertTrue(media._metadata_has_video(audio_selected_but_video_available))
+        audio_only = {
+            "id": "a1",
+            "vcodec": "none",
+            "formats": [
+                {"vcodec": "none", "acodec": "opus"},
+                {"ext": "mhtml", "vcodec": "images", "format_note": "storyboard"},
+            ],
+        }
+        self.assertFalse(media._metadata_has_video(audio_only))
+
+    def test_parse_showinfo_pts_handles_scientific_and_negative_and_no_invented_fallback(self):
+        sample = (
+            "[Parsed_showinfo_1 @ 0x1] n: 0 pts_time:-0.04 fmt:yuv420p\n"
+            "[Parsed_showinfo_1 @ 0x1] n: 1 pts_time:1e-05 fmt:yuv420p\n"
+            "[Parsed_showinfo_1 @ 0x1] n: 2 pts_time:1761.125 fmt:yuv420p\n"
+        )
+        self.assertEqual(media.parse_showinfo_pts(sample), [-0.04, 0.0, 1761.125])
+
+        # When showinfo emits no timestamps, make_contact_sheet returns [] instead of invented times
+        tools_no_pts = FakeTools(duration=12.0, showinfo_pts=None)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "clip.mp4"
+            dst = Path(tmp) / "sheet.jpg"
+            src.write_bytes(b"v")
+            with patch.object(media, "run_command", tools_no_pts):
+                times = media.make_contact_sheet(src, 12.0, dst, tiles=4)
+        self.assertEqual(times, [])
+
+    def test_unrelated_login_warning_does_not_turn_transport_error_into_exit_4(self):
+        err_msg = (
+            "WARNING: [youtube] sign in may be required for some optional formats\n"
+            "ERROR: [youtube] abc: HTTP Error 503: Service Unavailable"
+        )
+        code, _, err = run_cli(["--stdout", "--", REEL], FakeTools(ytdlp_error=err_msg))
+        self.assertEqual(code, 1)
+        self.assertNotIn("Browser fallback", err)
+
+    def test_sanitize_url_and_diagnostic_redact_userinfo_and_all_query_secrets(self):
+        raw_url = "https://user:superpass@cdn.example.com/path/video.mp4?X-Amz-Signature=SECRET99&Expires=123#frag"
+        cleaned = media.sanitize_url(raw_url)
+        self.assertEqual(cleaned, "https://cdn.example.com/path/video.mp4")
+        self.assertNotIn("superpass", cleaned)
+        self.assertNotIn("SECRET99", cleaned)
+
+        diag = media.sanitize_diagnostic(f"ERROR fetching {raw_url}\nCookie: session=MYCOOKIE")
+        self.assertNotIn("superpass", diag)
+        self.assertNotIn("SECRET99", diag)
+        self.assertNotIn("MYCOOKIE", diag)
+        self.assertIn("?<redacted>", diag)
+
+    def test_contact_sheet_uses_real_showinfo_pts_unknown_duration_and_update_1(self):
+        tools = FakeTools(duration=0.0, showinfo_pts=[0.0, 5.04, 10.08])
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "clip.mp4"
+            dst = Path(tmp) / "sheet.jpg"
+            src.write_bytes(b"v")
+            with patch.object(media, "run_command", tools):
+                times = media.make_contact_sheet(src, 0.0, dst, tiles=24)
+        self.assertEqual(times, [0.0, 5.04, 10.08])
+        cmd = tools.calls[0]
+        self.assertIn("-update", cmd)
+        self.assertEqual(cmd[cmd.index("-update") + 1], "1")
+        vf = cmd[cmd.index("-vf") + 1]
+        self.assertIn("showinfo", vf)
+        self.assertIn("select=", vf)
+        self.assertNotIn("240.0", vf)
+
+    def test_early_frames_duplicate_check_skips_download_and_whisper(self):
+        tools = FakeTools()
+        with tempfile.TemporaryDirectory() as tmp:
+            note = Path(tmp) / "custom.md"
+            sheet = Path(tmp) / "custom.frames.jpg"
+            sheet.write_bytes(b"existing sheet")
+            code, _, err = run_cli(["--output", str(note), "--", REEL], tools)
+        self.assertEqual(code, 3)
+        self.assertIn("Existing file preserved", err)
+        # Only metadata lookup should have run; no download (-f) and no whisper!
+        self.assertFalse(any(c[0] == "yt-dlp" and "-f" in c for c in tools.calls))
+        self.assertFalse(any(c[0] in ("mlx_whisper", "whisper") for c in tools.calls))
+
+    def test_raw_export_warns_when_frames_requested(self):
+        tools = FakeTools()
+        code, _, err = run_cli(["--stdout", "--format", "txt", "--frames", "--", REEL], tools)
+        self.assertEqual(code, 0)
+        self.assertIn("--frames is ignored for --format txt", err)
+
+    def test_stdout_does_not_leak_temp_frames_dir(self):
+        tools = FakeTools()
+        with tempfile.TemporaryDirectory() as custom_tmp:
+            prev_tempdir = media.tempfile.tempdir
+            media.tempfile.tempdir = custom_tmp
+            try:
+                code, out, err = run_cli(["--stdout", "--", REEL], tools)
+            finally:
+                media.tempfile.tempdir = prev_tempdir
+            self.assertEqual(code, 0)
+            self.assertIn("# Four motion tips", out)
+            self.assertIn("--stdout writes no files", err)
+            download = [c for c in tools.calls if c[0] == "yt-dlp" and "-f" in c][0]
+            self.assertEqual(download[download.index("-f") + 1], "ba/b")
+            self.assertEqual(list(Path(custom_tmp).iterdir()), [])
+
+    def test_check_deps_reports_staleness_and_js_runtime(self):
+        tools = FakeTools(version="2026.03.17")
+        code, out, _ = run_cli(["--check-deps"], tools)
+        self.assertEqual(code, 0)
+        self.assertIn("stale:", out)
+        self.assertIn("JS runtime (YouTube): deno, node", out)
+
+        def no_js(name):
+            return None if name in ("deno", "node") else f"/usr/bin/{name}"
+
+        code, out, _ = run_cli(["--check-deps"], FakeTools(version="2026.12.01"), which=no_js)
+        self.assertEqual(code, 0)
+        self.assertIn("JS runtime (YouTube): none found", out)
 
 
 if __name__ == "__main__":
