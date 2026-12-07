@@ -113,6 +113,30 @@ class OutputDirectoryTests(unittest.TestCase):
                 expected,
             )
 
+    def test_duplicate_detection_supports_media_id_frontmatter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp)
+            direct = output_dir / "legacy-media-direct.md"
+            direct.write_text('---\nmedia_id: "reel-xyz99"\n---\n', encoding="utf-8")
+            self.assertEqual(
+                youtube_fetcher.find_existing_transcript("reel-xyz99", output_dir),
+                direct,
+            )
+
+            paired = output_dir / "legacy-media-paired.md"
+            paired.write_text(
+                '---\nplatform: "TikTok"\nmedia_id: "abc123"\n---\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                youtube_fetcher.find_existing_transcript("tiktok-abc123", output_dir),
+                paired,
+            )
+
+            body_only = output_dir / "body-only.md"
+            body_only.write_text('Discussion mentioning media_id: "ghost99"\n', encoding="utf-8")
+            self.assertIsNone(youtube_fetcher.find_existing_transcript("ghost99", output_dir))
+
 
 class TranscriptSelectionTests(unittest.TestCase):
     def test_records_actual_fallback_language_and_caption_type(self):

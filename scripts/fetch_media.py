@@ -28,6 +28,7 @@ import sys
 import tempfile
 from datetime import date
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 # Shared helpers live in the sibling fetch_transcript.py; a plain import, no code loaded by path.
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
@@ -45,6 +46,14 @@ DEFAULT_TIMEOUT = 30.0
 FRAMES_AUTO_MAX_SECONDS = 180
 DEFAULT_TILES = 24
 TILE_COLUMNS = 6
+UNKNOWN_DURATION_TILE_STEP = 5.0
+
+VIDEO_FORMAT_SELECTOR = (
+    "b[protocol=https][ext=mp4][height<=1080]/"
+    "bv*[protocol=https][ext=mp4][vcodec^=avc1][height<=1080]+ba[protocol=https][ext=m4a]/"
+    "bv*[protocol=https][ext=mp4][height<=1080]+ba[protocol=https]/"
+    "b[height<=1080]/bv*[height<=1080]+ba/b"
+)
 
 ENGINES = {
     # Option spelling differs: mlx_whisper uses dashes, OpenAI whisper uses underscores.
@@ -52,9 +61,31 @@ ENGINES = {
     "whisper": {"command": "whisper", "model": "turbo", "sep": "_"},
 }
 
+FORMAT_ERROR_PATTERN = re.compile(
+    r"requested format is not available|no video formats found|requested format not available",
+    re.I,
+)
+
 ACCESS_PATTERN = re.compile(
-    r"login required|log ?in|sign in|--cookies|cookies-from-browser|private|rate.?limit"
-    r"|registered users|authenticat|HTTP Error 40[13]|not available|age.?restrict",
+    r"login required|log ?in|sign in|--cookies|cookies-from-browser|\bprivate\b|members[- ]only|rate.?limit"
+    r"|registered users|authenticat|HTTP Error 40[13]|HTTP Error 429|age.?restrict"
+    r"|requested content is not available|content is not available|content isn['’]t available"
+    r"|confirm you(?:'|’)re not a bot",
+    re.I,
+)
+
+EJS_WARNING_PATTERN = re.compile(
+    r"\[jsc\]|n challenge|challenge solver|remote components|js runtime|\bdeno\b|\bejs\b",
+    re.I,
+)
+
+SHOWINFO_PTS_PATTERN = re.compile(
+    r"\bpts_time:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?=\s|$)"
+)
+
+_URL_IN_TEXT_PATTERN = re.compile(r"https?://[^\s\"'<>]+", re.I)
+_SECRET_HEADER_PATTERN = re.compile(
+    r"((?:cookie|set-cookie|authorization|proxy-authorization|x-api-key)\s*:\s*)[^\r\n]+",
     re.I,
 )
 
@@ -72,20 +103,92 @@ The site needs a login or blocked the download. Options, in order:
 YTDLP_STALE_DAYS = 60
 
 
-def ytdlp_age_note(today: date | None = None) -> str:
-    """Warn when yt-dlp is old: site extractors break often and updates fix most blocks."""
+def ytdlp_version_info(today: date | None = None) -> dict:
+    """Return yt-dlp version, age in days, and staleness flag."""
     try:
         version = run_command(["yt-dlp", "--version"], timeout=20).stdout.strip()
         released = date(*[int(x) for x in version.split(".")[:3]])
     except (OSError, ValueError, TypeError, subprocess.SubprocessError):
-        return ""
+        return {"version": "", "age_days": None, "stale": False}
     age = ((today or date.today()) - released).days
-    if age < YTDLP_STALE_DAYS:
+    return {"version": version, "age_days": age, "stale": age >= YTDLP_STALE_DAYS}
+
+
+def ytdlp_age_note(today: date | None = None) -> str:
+    """Warn when yt-dlp is old: site extractors break often and updates fix most blocks."""
+    info = ytdlp_version_info(today)
+    if not info["stale"]:
         return ""
     return (
-        f"yt-dlp {version} is {age} days old, and sites change often. Updating it may fix this "
+        f"yt-dlp {info['version']} is {info['age_days']} days old, and sites change often. Updating it may fix this "
         "(brew upgrade yt-dlp, or pipx upgrade yt-dlp); ask the user before updating.\n"
     )
+
+
+def js_runtime_status() -> dict:
+    """Report available JavaScript runtimes used by yt-dlp for YouTube challenge solving."""
+    found = [name for name in ("deno", "node") if shutil.which(name)]
+    return {"available": bool(found), "runtime": found[0] if found else None, "found": found}
+
+
+def sanitize_url(url: str) -> str:
+    """Return a safe public URL with userinfo, fragments, and query secrets removed."""
+    raw = (url or "").strip()
+    if not raw or not is_url(raw):
+        return raw
+    try:
+        yt_id = core.extract_video_id(raw)
+        return f"https://www.youtube.com/watch?v={yt_id}"
+    except ValueError:
+        pass
+    parsed = urlsplit(raw)
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    return urlunsplit((parsed.scheme.lower(), netloc, parsed.path, "", ""))
+
+
+def sanitize_diagnostic(text: str) -> str:
+    """Redact credentials, auth headers, and full/signed URLs from tool diagnostics."""
+    def _redact_url(match: re.Match) -> str:
+        raw = match.group(0)
+        parsed = urlsplit(raw)
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parsed.port}" if parsed.port else host
+        suffix = "?<redacted>" if parsed.query else ""
+        return urlunsplit((parsed.scheme.lower(), netloc, parsed.path, "", "")) + suffix
+
+    cleaned = _URL_IN_TEXT_PATTERN.sub(_redact_url, text or "")
+    cleaned = _SECRET_HEADER_PATTERN.sub(r"\1<redacted>", cleaned)
+    return cleaned
+
+
+def extract_ytdlp_warnings(stderr: str, limit: int = 4) -> list[str]:
+    """Keep actionable yt-dlp warnings (especially EJS/JS-runtime lines) without noise."""
+    warnings = []
+    seen = set()
+    for raw in (stderr or "").splitlines():
+        line = sanitize_diagnostic(raw.strip())
+        if not line:
+            continue
+        if line.startswith("ERROR:"):
+            continue
+        if line.startswith("WARNING:") or EJS_WARNING_PATTERN.search(line):
+            if line not in seen:
+                seen.add(line)
+                warnings.append(line)
+            if len(warnings) >= limit:
+                break
+    return warnings
+
+
+def _emit_ytdlp_warnings(stderr: str, limit: int = 3) -> None:
+    """Surface bounded, redacted yt-dlp warnings even when yt-dlp exits 0."""
+    for warning in extract_ytdlp_warnings(stderr, limit=limit):
+        print(warning, file=sys.stderr)
 
 
 class AccessBlocked(RuntimeError):
@@ -148,14 +251,27 @@ def run_command(command: list[str], timeout: float | None = None) -> subprocess.
 
 
 def _tail(text: str, lines: int = 4) -> str:
-    return "\n".join((text or "").strip().splitlines()[-lines:]) or "no details"
+    return sanitize_diagnostic("\n".join((text or "").strip().splitlines()[-lines:])) or "no details"
+
+
+def _ytdlp_error_lines(stderr: str) -> str:
+    """Extract terminal ERROR: lines from yt-dlp stderr so unrelated warnings do not misclassify."""
+    lines = [line.strip() for line in (stderr or "").splitlines() if line.strip().startswith("ERROR:")]
+    return "\n".join(lines) if lines else (stderr or "")
 
 
 def _ytdlp_failure(result: subprocess.CompletedProcess) -> Exception:
-    detail = _tail(result.stderr)
-    if ACCESS_PATTERN.search(result.stderr or ""):
-        return AccessBlocked(detail)
-    return FetchFailed(f"yt-dlp failed: {detail}")
+    stderr = result.stderr or ""
+    error_text = _ytdlp_error_lines(stderr)
+    detail = _tail(stderr)
+    warnings = extract_ytdlp_warnings(stderr, limit=3)
+    extra = [w for w in warnings if w not in detail]
+    summary = detail if not extra else detail + "\n" + "\n".join(extra)
+    if FORMAT_ERROR_PATTERN.search(error_text):
+        return FetchFailed(f"yt-dlp failed: {summary}")
+    if ACCESS_PATTERN.search(error_text):
+        return AccessBlocked(summary)
+    return FetchFailed(f"yt-dlp failed: {summary}")
 
 
 def ytdlp_base(timeout: float, cookies_from_browser: str | None) -> list[str]:
@@ -164,7 +280,6 @@ def ytdlp_base(timeout: float, cookies_from_browser: str | None) -> list[str]:
         "--ignore-config",
         "--no-playlist",
         "--no-cache-dir",
-        "--no-warnings",
         "--socket-timeout",
         str(timeout),
         "--retries",
@@ -175,17 +290,41 @@ def ytdlp_base(timeout: float, cookies_from_browser: str | None) -> list[str]:
     return command
 
 
+def _format_has_video(fmt: dict) -> bool:
+    ext = str(fmt.get("ext") or "").lower()
+    vcodec = str(fmt.get("vcodec") or "").lower()
+    note = str(fmt.get("format_note") or "").lower()
+    if ext == "mhtml" or vcodec == "images" or "storyboard" in note:
+        return False
+    if vcodec and vcodec != "none":
+        return True
+    return bool(fmt.get("width"))
+
+
+def _metadata_has_video(data: dict) -> bool:
+    """Return True if the source exposes any video stream (top-level, selected, or catalogue)."""
+    if _format_has_video(data):
+        return True
+    requested = data.get("requested_formats") or []
+    if any(_format_has_video(item) for item in requested if isinstance(item, dict)):
+        return True
+    formats = data.get("formats") or []
+    return any(_format_has_video(item) for item in formats if isinstance(item, dict))
+
+
 def fetch_remote_metadata(url: str, timeout: float, cookies_from_browser: str | None = None) -> dict:
     command = ytdlp_base(timeout, cookies_from_browser) + ["--skip-download", "--dump-single-json", "--", url]
     result = run_command(command, timeout=timeout * 4)
     if result.returncode != 0:
         raise _ytdlp_failure(result)
+    _emit_ytdlp_warnings(result.stderr)
     try:
         data = json.loads(result.stdout)
     except ValueError as error:
         raise FetchFailed("yt-dlp returned unreadable metadata") from error
-    vcodec = str(data.get("vcodec") or "")
-    has_video = bool(data.get("width")) or (vcodec not in ("", "none"))
+    if not isinstance(data, dict):
+        raise FetchFailed("yt-dlp returned unreadable metadata")
+    has_video = _metadata_has_video(data)
     return {
         "title": data.get("title") or data.get("description", "")[:60] or "Untitled",
         "creator": data.get("uploader") or data.get("channel") or data.get("creator") or "Unknown",
@@ -206,18 +345,22 @@ def download_remote(
     timeout: float,
     cookies_from_browser: str | None = None,
 ) -> Path:
-    fmt = "b[height<=1080]/bv*[height<=1080]+ba/b" if want_video else "ba/b"
+    fmt = VIDEO_FORMAT_SELECTOR if want_video else "ba/b"
     command = ytdlp_base(timeout, cookies_from_browser) + ["-f", fmt]
     if want_video:
         command += ["--merge-output-format", "mp4"]
     command += ["-o", str(workdir / "media.%(ext)s"), "--", url]
-    result = run_command(command)
+    result = run_command(command, timeout=max(timeout * 20, 600.0))
     if result.returncode != 0:
         raise _ytdlp_failure(result)
+    _emit_ytdlp_warnings(result.stderr)
     files = [p for p in workdir.glob("media.*") if p.suffix not in (".part", ".json", ".ytdl")]
     if not files:
         raise FetchFailed("yt-dlp finished but saved no media file")
-    return max(files, key=lambda p: p.stat().st_size)
+    best = max(files, key=lambda p: p.stat().st_size)
+    if best.stat().st_size == 0:
+        raise FetchFailed("yt-dlp saved an empty media file")
+    return best
 
 
 def probe_media(path: Path) -> dict:
@@ -236,8 +379,13 @@ def probe_media(path: Path) -> dict:
     )
     if result.returncode != 0:
         raise FetchFailed(f"ffprobe could not read {path.name}: {_tail(result.stderr)}")
-    data = json.loads(result.stdout or "{}")
-    streams = data.get("streams") or []
+    try:
+        data = json.loads(result.stdout or "{}")
+    except ValueError as error:
+        raise FetchFailed(f"ffprobe returned unreadable JSON for {path.name}") from error
+    if not isinstance(data, dict):
+        raise FetchFailed(f"ffprobe returned unexpected metadata for {path.name}")
+    streams = [s for s in (data.get("streams") or []) if isinstance(s, dict)]
     has_video = any(
         s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic")
         for s in streams
@@ -250,9 +398,10 @@ def probe_media(path: Path) -> dict:
     return {"duration": duration, "has_video": has_video, "has_audio": has_audio}
 
 
-def extract_audio(source: Path, destination: Path) -> None:
+def extract_audio(source: Path, destination: Path, timeout: float = 300.0) -> None:
     result = run_command(
-        ["ffmpeg", "-v", "error", "-y", "-i", str(source), "-vn", "-ac", "1", "-ar", "16000", str(destination)]
+        ["ffmpeg", "-v", "error", "-y", "-i", str(source), "-vn", "-ac", "1", "-ar", "16000", str(destination)],
+        timeout=timeout,
     )
     if result.returncode != 0:
         raise FetchFailed(f"ffmpeg could not extract audio: {_tail(result.stderr)}")
@@ -271,6 +420,7 @@ def transcribe(
     model: str | None = None,
     language: str | None = None,
     hint: str = "",
+    timeout: float = 1800.0,
 ) -> tuple[list[dict], str]:
     config = ENGINES[engine]
     sep = config["sep"]
@@ -293,15 +443,22 @@ def transcribe(
     prompt = vocabulary_prompt(hint)
     if prompt:
         command += [f"--initial{sep}prompt", prompt]
-    result = run_command(command)
+    result = run_command(command, timeout=timeout)
     if result.returncode != 0:
         raise FetchFailed(f"{config['command']} failed: {_tail(result.stderr)}")
     outputs = sorted(out_dir.glob("*.json"))
     if not outputs:
         raise FetchFailed(f"{config['command']} wrote no transcript")
-    data = json.loads(outputs[0].read_text(encoding="utf-8"))
+    try:
+        data = json.loads(outputs[0].read_text(encoding="utf-8"))
+    except ValueError as error:
+        raise FetchFailed(f"{config['command']} wrote unreadable JSON") from error
+    if not isinstance(data, dict):
+        raise FetchFailed(f"{config['command']} wrote unexpected JSON structure")
     segments = []
     for item in data.get("segments") or []:
+        if not isinstance(item, dict):
+            continue
         text = core.sanitize_inline_text(item.get("text", ""))
         if text:
             start = float(item.get("start") or 0)
@@ -320,21 +477,65 @@ def should_capture_frames(choice: str | None, duration: float, has_video: bool) 
 
 
 def tile_times(duration: float, tiles: int) -> list[float]:
-    step = duration / tiles if tiles else 0
+    if duration <= 0 or tiles <= 0:
+        return []
+    step = duration / tiles
     return [round(i * step, 2) for i in range(tiles) if i * step < duration]
 
 
-def make_contact_sheet(source: Path, duration: float, destination: Path, tiles: int = DEFAULT_TILES) -> list[float]:
-    """Write one image of evenly spaced frames, left to right then top to bottom."""
+def parse_showinfo_pts(stderr: str) -> list[float]:
+    """Extract signed finite decoded frame PTS values (in seconds) from ffmpeg showinfo output."""
+    times = []
+    for match in SHOWINFO_PTS_PATTERN.finditer(stderr or ""):
+        try:
+            value = float(match.group(1))
+        except ValueError:
+            continue
+        if math.isfinite(value):
+            times.append(round(value, 3))
+    return times
+
+
+def make_contact_sheet(
+    source: Path,
+    duration: float,
+    destination: Path,
+    tiles: int = DEFAULT_TILES,
+    timeout: float = 300.0,
+) -> list[float]:
+    """Write one image of evenly spaced frames, returning verified decoded PTS only."""
     rows = math.ceil(tiles / TILE_COLUMNS)
-    rate = tiles / max(duration, 0.1)
-    vf = f"fps={rate:.6f},scale='if(gt(iw,ih),360,270)':-2,tile={TILE_COLUMNS}x{rows}"
-    result = run_command(
-        ["ffmpeg", "-v", "error", "-y", "-i", str(source), "-vf", vf, "-frames:v", "1", "-q:v", "3", str(destination)]
+    step = (duration / tiles) if duration > 0 and tiles > 0 else UNKNOWN_DURATION_TILE_STEP
+    step = max(step, 0.05)
+    vf = (
+        f"select='isnan(prev_selected_t)+gte(t-prev_selected_t,{step:.6f})',"
+        f"showinfo,scale='if(gt(iw,ih),360,270)':-2,tile={TILE_COLUMNS}x{rows}"
     )
-    if result.returncode != 0 or not destination.exists():
+    result = run_command(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-v",
+            "info",
+            "-y",
+            "-i",
+            str(source),
+            "-vf",
+            vf,
+            "-frames:v",
+            "1",
+            "-update",
+            "1",
+            "-q:v",
+            "3",
+            str(destination),
+        ],
+        timeout=timeout,
+    )
+    if result.returncode != 0 or not destination.exists() or destination.stat().st_size == 0:
         raise FetchFailed(f"ffmpeg could not make the contact sheet: {_tail(result.stderr)}")
-    return tile_times(duration, tiles)
+    decoded = parse_showinfo_pts(result.stderr)[:tiles]
+    return [round(max(0.0, t), 2) for t in decoded]
 
 
 # ── Output ─────────────────────────────────────────────────────────────────
@@ -427,10 +628,13 @@ def build_markdown(
         quoted = "\n".join(f"> {line}" if line.strip() else ">" for line in description.splitlines())
         sections.append(f"## Description\n\n{quoted}")
     if frames_file:
-        times = " · ".join(f"{i} {core.format_timestamp(t)}" for i, t in enumerate(frame_times or [], 1))
+        if frame_times:
+            times = " · ".join(f"{i} {core.format_timestamp(t)}" for i, t in enumerate(frame_times, 1))
+            caption = f"Tiles read left to right, top to bottom: {times}"
+        else:
+            caption = "Tiles read left to right, top to bottom (decoded frame timestamps unavailable)."
         sections.append(
-            f"## Frames\n\n![Contact sheet](<{frames_file}>)\n\n"
-            f"Tiles read left to right, top to bottom: {times}"
+            f"## Frames\n\n![Contact sheet](<{frames_file}>)\n\n{caption}"
         )
     transcript = render_raw(segments, "txt", timestamps=True) if segments else "_No speech was detected._"
     sections.append(
@@ -502,9 +706,14 @@ def run(args) -> int:
     model = args.model or ENGINES[engine]["model"]
 
     fmt = "md" if args.fmt in ("md", "markdown", "text") else args.fmt
+    if fmt != "md" and args.frames == "on":
+        print(
+            f"Warning: --frames is ignored for --format {fmt}; use --format md or scripts/fetch_visuals.py for frames.",
+            file=sys.stderr,
+        )
     explicit = Path(args.output).expanduser() if args.output else None
     output_dir = core.resolve_output_directory(args.output, args.output_dir)
-    if explicit and not args.stdout and explicit.exists() and not args.force:
+    if explicit and not args.stdout and (explicit.exists() or explicit.is_symlink()) and not args.force:
         print(f"Existing file preserved: {explicit.absolute()}. Use --force only to replace it.", file=sys.stderr)
         return EXIT_DUPLICATE_SKIPPED
 
@@ -513,8 +722,13 @@ def run(args) -> int:
         try:
             if remote:
                 meta = apply_overrides(fetch_remote_metadata(source, args.timeout, args.cookies_from_browser), args)
+                local_info = None
             else:
-                meta = local_metadata(Path(source).expanduser(), args)
+                local_media = Path(source).expanduser()
+                meta = local_metadata(local_media, args)
+                local_info = probe_media(local_media)
+                meta["duration"] = meta["duration"] or local_info["duration"]
+                meta["has_video"] = local_info["has_video"]
 
             today = date.today().isoformat()
             out_path = explicit
@@ -526,15 +740,30 @@ def run(args) -> int:
                         return EXIT_DUPLICATE_SKIPPED
                 out_path = output_dir / f"{today}_{core.slugify(meta['title'])}_[{media_key(meta)}].{fmt}"
 
+            if out_path is not None and not args.stdout and not args.force:
+                if out_path.exists() or out_path.is_symlink():
+                    print(f"Existing file preserved: {out_path.absolute()}. Use --force only to replace it.", file=sys.stderr)
+                    return EXIT_DUPLICATE_SKIPPED
+                if fmt == "md" and should_capture_frames(args.frames, meta["duration"], meta["has_video"]):
+                    sheet_check = out_path.with_name(out_path.stem + ".frames.jpg")
+                    if sheet_check.exists() or sheet_check.is_symlink():
+                        print(f"Existing file preserved: {sheet_check.absolute()}. Use --force only to replace it.", file=sys.stderr)
+                        return EXIT_DUPLICATE_SKIPPED
+
             if remote:
-                want_video = fmt == "md" and should_capture_frames(args.frames, meta["duration"], meta["has_video"])
+                want_video = (
+                    fmt == "md"
+                    and not args.stdout
+                    and should_capture_frames(args.frames, meta["duration"], meta["has_video"])
+                )
                 print(f"Downloading from {meta['platform']}…", file=sys.stderr)
                 media = download_remote(source, workdir, want_video or args.keep_media, args.timeout, args.cookies_from_browser)
+                info = probe_media(media)
+                meta["duration"] = meta["duration"] or info["duration"]
+                meta["has_video"] = info["has_video"]
             else:
                 media = Path(source).expanduser()
-            info = probe_media(media)
-            meta["duration"] = meta["duration"] or info["duration"]
-            meta["has_video"] = info["has_video"]
+                info = local_info
 
             audio_source = Path(args.audio_file).expanduser() if args.audio_file else media
             if audio_source is media and not info["has_audio"]:
@@ -542,9 +771,17 @@ def run(args) -> int:
                 print("No audio track found; the note has frames only.", file=sys.stderr)
             else:
                 wav = workdir / "audio.wav"
-                extract_audio(audio_source, wav)
+                extract_audio(audio_source, wav, timeout=max(args.timeout * 10, 300.0))
                 print(f"Transcribing with {ENGINES[engine]['command']} ({model})…", file=sys.stderr)
-                segments, language = transcribe(wav, workdir, engine, model, args.lang, args.hint)
+                segments, language = transcribe(
+                    wav,
+                    workdir,
+                    engine,
+                    model,
+                    args.lang,
+                    args.hint,
+                    timeout=max(args.timeout * 60, 1800.0),
+                )
 
             if fmt != "md":
                 output = render_raw(segments, fmt, args.timestamps)
@@ -553,16 +790,27 @@ def run(args) -> int:
                 frames_file, times = "", []
                 if should_capture_frames(args.frames, meta["duration"], info["has_video"]):
                     if args.stdout:
-                        sheet = Path(tempfile.mkdtemp(prefix="media-fetcher-frames-")) / "frames.jpg"
+                        print(
+                            "Note: --stdout writes no files, so no contact sheet was saved. "
+                            "Omit --stdout or use scripts/fetch_visuals.py to save frames.",
+                            file=sys.stderr,
+                        )
                     else:
                         sheet = out_path.with_name(out_path.stem + ".frames.jpg")
-                        if sheet.exists() and not args.force:
+                        if (sheet.exists() or sheet.is_symlink()) and not args.force:
                             print(f"Existing file preserved: {sheet.absolute()}. Use --force only to replace it.", file=sys.stderr)
                             return EXIT_DUPLICATE_SKIPPED
+                        if sheet.is_symlink():
+                            raise OSError(f"Refusing to replace a symbolic link: {sheet}")
                         sheet.parent.mkdir(parents=True, exist_ok=True)
-                    times = make_contact_sheet(media, meta["duration"], sheet)
-                    frames_file = str(sheet) if args.stdout else sheet.name
-                    print(f"Frames: {sheet.absolute()}", file=sys.stderr)
+                        times = make_contact_sheet(
+                            media,
+                            meta["duration"],
+                            sheet,
+                            timeout=max(args.timeout * 10, 300.0),
+                        )
+                        frames_file = sheet.name
+                        print(f"Frames: {sheet.absolute()}", file=sys.stderr)
                 output = build_markdown(
                     meta,
                     segments,
@@ -615,7 +863,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="md=archival note with frames (default); txt/json/srt/vtt=transcript only")
     parser.add_argument("--output", "-o", help="Exact output file")
     parser.add_argument("--output-dir", help="Directory for the default file name")
-    parser.add_argument("--stdout", action="store_true", help="Print instead of saving (frames go to a temporary folder)")
+    parser.add_argument("--stdout", action="store_true", help="Print only the result; write no files (skips contact sheet)")
     parser.add_argument("--force", action="store_true", help="Replace existing output")
     parser.add_argument("--timestamps", action="store_true", help="Add [mm:ss] to txt output")
     parser.add_argument("--lang", help="Spoken language code for Whisper (default: detect)")
@@ -649,6 +897,15 @@ def main(argv=None) -> int:
             core.print_dependency_report(missing)
             return EXIT_MISSING_DEPS
         print(f"All tools found. Whisper engine: {ENGINES[available_engine(args.engine)]['command']}")
+        ver = ytdlp_version_info()
+        if ver["version"]:
+            stale_note = f" (stale: {ver['age_days']} days old; update recommended)" if ver["stale"] else ""
+            print(f"yt-dlp: {ver['version']}{stale_note}")
+        js = js_runtime_status()
+        if js["available"]:
+            print(f"JS runtime (YouTube): {', '.join(js['found'])}")
+        else:
+            print("JS runtime (YouTube): none found (install deno or node if YouTube challenge solving fails)")
         return EXIT_SUCCESS
     if not args.source:
         parser.print_usage(sys.stderr)

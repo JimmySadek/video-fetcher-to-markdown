@@ -125,11 +125,29 @@ def print_dependency_report(missing: list[dict]) -> None:
 
 
 # ── Duplicate detection ────────────────────────────────────────────────────
+def _parse_frontmatter_scalar(frontmatter: str, key: str) -> str:
+    """Return a single frontmatter scalar value, unquoting YAML/JSON quotes."""
+    match = re.search(rf"^{re.escape(key)}:\s*(.+?)\s*$", frontmatter, re.M)
+    if not match:
+        return ""
+    raw = match.group(1).strip()
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        try:
+            value = json.loads(raw)
+            return str(value)
+        except ValueError:
+            return raw[1:-1]
+    if len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'":
+        return raw[1:-1]
+    return raw
+
+
 def find_existing_transcript(video_id: str, transcripts_dir: Path) -> Path | None:
-    """Find an existing transcript for this video_id.
+    """Find an existing transcript for this video_id or media_key.
 
     Fast path: match *_[VIDEO_ID].md filenames without reading file contents.
-    Fallback: scan file contents for backwards compatibility with older files.
+    Fallback: scan file frontmatter for backwards compatibility with older files
+    (supports both YouTube ``video_id:`` and ``fetch_media.py`` ``media_id:`` notes).
     """
     if not transcripts_dir.exists():
         return None
@@ -147,10 +165,21 @@ def find_existing_transcript(video_id: str, transcripts_dir: Path) -> Path | Non
             with md_file.open(encoding="utf-8", errors="ignore") as f:
                 head = f.read(16384)
             match = re.match(r"\A\ufeff?---\r?\n(.*?)\r?\n---(?:\r?\n|$)", head, re.S)
-            if match and re.search(
-                rf"^video_id:\s*['\"]?{re.escape(video_id)}['\"]?\s*$",
-                match.group(1),
+            if not match:
+                continue
+            frontmatter = match.group(1)
+            if re.search(
+                rf"^(?:video_id|media_id):\s*['\"]?{re.escape(video_id)}['\"]?\s*$",
+                frontmatter,
                 re.M,
+            ):
+                return md_file
+            platform_val = _parse_frontmatter_scalar(frontmatter, "platform")
+            media_id_val = _parse_frontmatter_scalar(frontmatter, "media_id")
+            if (
+                platform_val
+                and media_id_val
+                and slugify(f"{platform_val}-{media_id_val}") == video_id
             ):
                 return md_file
         except OSError:
@@ -283,6 +312,17 @@ def create_http_session(timeout: float):
     return TimeoutSession()
 
 
+def _sanitize_metadata_stderr(text: str) -> str:
+    cleaned = re.sub(r"https?://[^\s\"'<>]+", "<url>", text or "", flags=re.I)
+    cleaned = re.sub(
+        r"((?:cookie|set-cookie|authorization|proxy-authorization|x-api-key)\s*:\s*)[^\r\n]+",
+        r"\1<redacted>",
+        cleaned,
+        flags=re.I,
+    )
+    return cleaned
+
+
 def fetch_video_metadata(video_id: str, timeout: float = DEFAULT_TIMEOUT) -> dict:
     """Fetch full video metadata via yt-dlp (title, channel, description, etc.)."""
     if not shutil.which("yt-dlp"):
@@ -298,7 +338,6 @@ def fetch_video_metadata(video_id: str, timeout: float = DEFAULT_TIMEOUT) -> dic
                 "--no-cache-dir",
                 "--skip-download",
                 "--dump-single-json",
-                "--no-warnings",
                 "--socket-timeout",
                 str(timeout),
                 "--retries",
@@ -311,13 +350,32 @@ def fetch_video_metadata(video_id: str, timeout: float = DEFAULT_TIMEOUT) -> dic
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
             timeout=timeout * 2,
         )
+        stderr_text = result.stderr if isinstance(result.stderr, str) else ""
         if result.returncode != 0:
-            print("Warning: yt-dlp failed, falling back to oEmbed", file=sys.stderr)
+            detail = _sanitize_metadata_stderr(
+                " ".join(stderr_text.strip().splitlines()[-2:])
+            )
+            msg = "Warning: yt-dlp failed, falling back to oEmbed"
+            if detail:
+                msg += f" ({detail[:240]})"
+            print(msg, file=sys.stderr)
             return _fetch_metadata_oembed(video_id, timeout)
 
+        emitted = 0
+        for raw_line in stderr_text.splitlines():
+            line = raw_line.strip()
+            if line.startswith("WARNING:"):
+                print(_sanitize_metadata_stderr(line), file=sys.stderr)
+                emitted += 1
+                if emitted >= 3:
+                    break
+
         data = json.loads(result.stdout)
+        if not isinstance(data, dict):
+            raise ValueError("metadata must be a JSON object")
         return {
             "title": data.get("title") or "Untitled",
             "channel": data.get("channel") or data.get("uploader") or "Unknown",
