@@ -4,18 +4,31 @@
   <img src="assets/banner.png" alt="Video Fetcher to Markdown: YouTube, TikTok and Instagram links into Markdown notes with frames" width="100%">
 </p>
 
+<p align="center">
+  <a href="https://github.com/JimmySadek/video-fetcher-to-markdown/releases/latest"><img src="https://img.shields.io/github/v/release/JimmySadek/video-fetcher-to-markdown?label=version" alt="Latest release version"></a>
+  <a href="https://github.com/JimmySadek/video-fetcher-to-markdown/actions/workflows/ci.yml"><img src="https://github.com/JimmySadek/video-fetcher-to-markdown/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
+  <a href="#install-runtime-dependencies"><img src="https://img.shields.io/badge/python-3.8--3.14-blue.svg" alt="Python 3.8-3.14"></a>
+</p>
+
 A video link in, a structured archival Markdown note out. Capture the transcript,
 creator metadata, description, chapters, actual language, and provenance in one
-Obsidian-ready file, without an API key. YouTube captions are read directly;
-Instagram, TikTok, X, Vimeo, Facebook and other sites are transcribed on your own
-machine with Whisper, with a contact sheet of frames for short videos.
+Obsidian-ready file, without an API key.
+
+YouTube captions are read directly without downloading media. When on-screen content
+matters (charts, slides, code, UI), `scripts/fetch_visuals.py` extracts verified
+full-resolution frames at exact timestamps, short windows, or an overview without
+requiring Whisper. Instagram, TikTok, X, Vimeo, Facebook, captionless YouTube videos,
+and local files are transcribed on your own machine with Whisper, with a contact sheet
+of frames for short videos.
 
 ```bash
 npx skills add JimmySadek/video-fetcher-to-markdown
 ```
 
-Read the [v2.0.0 release notes](https://github.com/JimmySadek/video-fetcher-to-markdown/releases/tag/v2.0.0)
-for other video sites, local Whisper transcription, frames, and the login-wall fallback.
+Read the [v2.1.0 release notes](https://github.com/JimmySadek/video-fetcher-to-markdown/releases/tag/v2.1.0)
+for Whisper-free visual frame inspection (`fetch_visuals.py`), direct HTTPS YouTube
+stream seeking, and media and caption extraction hardening.
 
 > **Formerly YouTube Fetcher to Markdown.** Existing installs keep working and keep
 > updating: the skill is still named `youtube-fetcher`, and GitHub redirects the old
@@ -369,8 +382,9 @@ agents. Manual users can run the Python script directly.
 - **Subprocess:** uses the local `yt-dlp` executable with user configuration,
   playlist expansion, caching, and downloads disabled. Its process timeout is
   twice `--timeout`; individual HTTP requests each have their own timeout.
-- Videos must expose captions. Private, restricted, or caption-disabled videos
-  may fail.
+- `fetch_transcript.py` requires accessible YouTube captions. Private, restricted, or
+  caption-disabled videos fail on that path; use `fetch_media.py` for local Whisper
+  transcription or `fetch_visuals.py` for frame inspection on public playable videos.
 - `fetch_transcript.py` does not download media. `fetch_visuals.py` seeks direct HTTPS video streams (or bounded sections) to extract verified full-resolution frames without Whisper. `fetch_media.py` downloads media, runs Whisper locally, and makes a verified contact sheet. None of the scripts identify speakers, and YouTube machine translation is opt-in.
 - Captions may contain recognition errors; the archive preserves source text
   rather than silently correcting, summarizing, or treating it as instructions.
@@ -386,6 +400,7 @@ agents. Manual users can run the Python script directly.
 | Timeout | Check connectivity or increase `--timeout`. This is a per-request connect/read limit, not a whole-command deadline. |
 | No description/title metadata | Captions can still succeed. Check `metadata_source`; use `--no-metadata` when metadata is unnecessary. |
 | Site needs a login / exit `4` | See [Other video sites](#other-video-sites): update `yt-dlp`, use the browser fallback, or pass `--cookies-from-browser` yourself. |
+| Visual capture returns `transcript_only` | Check the manifest's `blocker` and `recommendation`, and run `scripts/fetch_visuals.py --check-deps`. Update a stale `yt-dlp`, install `deno` or `node` when a JS runtime is missing, use a signed-out browser player fallback on public URLs, or share a local clip or screenshot for the requested timestamp. |
 | Existing file / exit `3` | Choose a different `--output` or explicitly approve replacement with `--force`. |
 | Save error | Check the directory, permissions, and available disk space. Replacing a symbolic-link destination is refused. |
 
